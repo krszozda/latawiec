@@ -977,6 +977,14 @@ class Grid(_Container):
             # cell empty on both platforms; unset widths become wrap_content.
             if div.width is None:
                 div.width = dv.DivWrapContentSize()
+            # A cell that asked to fill its column needs the weight spelled
+            # out. The schema says cells with no weight "divide the place
+            # equally"; neither shell does that in a grid — both read an
+            # absent weight as a column with nothing to size it by, lay it
+            # out zero wide, and draw the cell nowhere while its row keeps
+            # the height.
+            elif isinstance(div.width, dv.DivMatchParentSize):
+                div.width.weight = 1
             items.append(div)
         return dv.DivGrid(column_count=self.columns, items=items)
 

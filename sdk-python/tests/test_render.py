@@ -577,6 +577,16 @@ def test_grid_keeps_an_explicit_child_width() -> None:
     assert item["width"] == {"type": "fixed", "value": 80}
 
 
+def test_a_grid_cell_that_fills_its_column_carries_a_weight() -> None:
+    """Without it both shells lay the column out zero wide and the cell
+    disappears, while its row keeps the height.
+    """
+    card = lt.render(lt.Grid(lt.Text("a", style=lt.Style(width="fill")), columns=2))
+
+    item = card["card"]["states"][0]["div"]["items"][0]
+    assert item["width"] == {"type": "match_parent", "weight": 1.0}
+
+
 def test_separator_draws_a_colored_rule() -> None:
     card = lt.render(lt.Separator(color="#000000"))
 

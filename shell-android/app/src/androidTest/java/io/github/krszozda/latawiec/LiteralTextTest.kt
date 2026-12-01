@@ -3,7 +3,6 @@ package io.github.krszozda.latawiec
 import android.content.Intent
 import android.os.SystemClock
 import android.view.View
-import android.view.ViewGroup
 import android.widget.TextView
 import androidx.core.net.toUri
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -37,16 +36,9 @@ class LiteralTextTest {
         instrumentation.runOnMainSync {
             ActivityLifecycleMonitorRegistry.getInstance()
                 .getActivitiesInStage(Stage.RESUMED)
-                .forEach { collect(it.window.decorView, views) }
+                .forEach { flatten(it.window.decorView, views) }
         }
         return views
-    }
-
-    private fun collect(view: View, into: MutableList<View>) {
-        into.add(view)
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) collect(view.getChildAt(i), into)
-        }
     }
 
     private fun texts(views: List<View>): List<String> =

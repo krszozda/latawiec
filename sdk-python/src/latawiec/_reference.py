@@ -53,7 +53,9 @@ Components:
   instead, and has to be an http(s) URL carrying all three placeholders.
   The Android fallback is OpenStreetMap's own server, a courtesy
   with a usage policy — ship a real app pointing at your own
-- Grid(*children, columns=N)  # fixed columns, row by row
+- Grid(*children, columns=N)  # fixed columns, row by row; a cell given
+  style=Style(width="fill") takes its whole column, one with no width of its
+  own is as wide as what it holds
 - Pager(*children, id=None, spacing=None) + Indicator(pager=id)  # swipeable
   pages with dots
 - Tabs(("Title", component), ...)  # in-screen tabs; the native bottom bar is
