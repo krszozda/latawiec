@@ -226,6 +226,23 @@ def literal() -> lt.Component:
     )
 
 
+def tile(label: str, color: str) -> lt.Component:
+    return lt.Column(
+        lt.Text(label, size=18, color="#FFFFFF"),
+        style=lt.Style(width="fill", height=96, background=color, padding=12),
+    )
+
+
+@app.screen("tiles")
+def tiles() -> lt.Component:
+    # The fixture for the shells' grid tests: two cells that ask to fill
+    # their column, which the tests expect to find side by side.
+    return lt.Column(
+        lt.Text("Tiles", size=28, weight="bold", style=lt.Style(margin=48)),
+        lt.Grid(tile("north", "#2962FF"), tile("south", "#00897B"), columns=2),
+    )
+
+
 @app.screen("where", live=True)
 def where(ctx: lt.Context) -> lt.Component:
     return lt.Column(
