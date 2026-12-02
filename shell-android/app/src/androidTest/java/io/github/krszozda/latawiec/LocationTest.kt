@@ -19,6 +19,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -29,6 +30,29 @@ private const val REGISTER_MS = 2_000L
 private const val SERVER = "http://10.0.2.2:8001"
 private const val LATITUDE = 52.2297
 private const val LONGITUDE = 21.0122
+
+/** Just past the age at which the shell stops taking a fix as current. */
+private const val STALE_AGE_MS = 11_000L
+
+/** Somewhere the device plainly is not, so taking the old fix is visible. */
+private const val STALE_LATITUDE = 10.0
+private const val STALE_LONGITUDE = 20.0
+
+/**
+ * The shell asks every enabled provider and answers whichever gets in first,
+ * so standing in for `gps` alone leaves the test asserting on a coin toss: on
+ * an emulator with Play services it is usually `fused` that answers, with an
+ * estimate of its own, and the fix published here never comes up. These three
+ * are every provider a test can stand in for — `passive` refuses ("Cannot mock
+ * the passive provider") but only relays what other clients are given, and
+ * they read from these.
+ */
+private val PROVIDERS = listOf(
+    LocationManager.GPS_PROVIDER,
+    LocationManager.NETWORK_PROVIDER,
+    // LocationManager.FUSED_PROVIDER is API 31 and the shell supports 26.
+    "fused",
+)
 
 // The fixture: `uv run uvicorn examples.tabs:app --host 0.0.0.0 --port 8001`
 // from sdk-python/ on the host.
@@ -48,6 +72,13 @@ class LocationTest {
             "\"$text\" did not appear",
             device.wait(Until.hasObject(By.text(screenText(text))), TIMEOUT_MS),
         )
+    }
+
+    /** Which fix the shell settled on is the question, so name the one shown. */
+    private fun awaitFix(expected: String) {
+        if (device.wait(Until.hasObject(By.text(screenText(expected))), TIMEOUT_MS)) return
+        val shown = device.findObject(By.textStartsWith("At "))?.text ?: "no fix line at all"
+        fail("\"$expected\" did not appear; the screen reads \"$shown\"")
     }
 
     /** Reading to EOF is what waits for the command to finish. */
@@ -84,16 +115,18 @@ class LocationTest {
     }
 
     private fun publish(latitude: Double, longitude: Double) {
-        manager.setTestProviderLocation(
-            LocationManager.GPS_PROVIDER,
-            Location(LocationManager.GPS_PROVIDER).apply {
-                this.latitude = latitude
-                this.longitude = longitude
-                accuracy = 5f
-                time = System.currentTimeMillis()
-                elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
-            },
-        )
+        for (provider in PROVIDERS) {
+            manager.setTestProviderLocation(
+                provider,
+                Location(provider).apply {
+                    this.latitude = latitude
+                    this.longitude = longitude
+                    accuracy = 5f
+                    time = System.currentTimeMillis()
+                    elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+                },
+            )
+        }
     }
 
     /**
@@ -113,24 +146,25 @@ class LocationTest {
     }
 
     @After
-    fun removeTestProvider() {
-        runCatching { manager.removeTestProvider(LocationManager.GPS_PROVIDER) }
+    fun removeTestProviders() {
+        for (provider in PROVIDERS) runCatching { manager.removeTestProvider(provider) }
     }
 
     // The two 1s are POWER_USAGE_LOW and ACCURACY_FINE. Their named
     // constants live in ProviderProperties, which is API 31, and the shell
     // supports 26.
     @SuppressLint("WrongConstant")
-    @Test
-    fun aFixLandsInTheScreenVariableAndReachesTheServer() {
-        allowLocation()
-        post("forget_spot")
-        manager.addTestProvider(
-            LocationManager.GPS_PROVIDER,
-            false, false, false, false, true, true, true, 1, 1,
-        )
-        manager.setTestProviderEnabled(LocationManager.GPS_PROVIDER, true)
+    private fun takeOverProviders() {
+        for (provider in PROVIDERS) {
+            manager.addTestProvider(
+                provider,
+                false, false, false, false, true, true, true, 1, 1,
+            )
+            manager.setTestProviderEnabled(provider, true)
+        }
+    }
 
+    private fun openWhereAmI() {
         context.startActivity(
             Intent(context, MainActivity::class.java)
                 .setAction(Intent.ACTION_VIEW)
@@ -139,15 +173,54 @@ class LocationTest {
                 .putExtra("serverUrl", SERVER),
         )
         awaitScreenText("Where am I")
+    }
+
+    @Test
+    fun aFixLandsInTheScreenVariableAndReachesTheServer() {
+        allowLocation()
+        post("forget_spot")
+        takeOverProviders()
+
+        openWhereAmI()
         awaitScreenText("Server saw nothing")
 
         device.findObject(By.text(screenText("Find me"))).click()
         publishWhileTheTapLands()
 
         // The fix reaches the screen variable...
-        awaitScreenText("At 52.229700,21.012200")
+        awaitFix("At 52.229700,21.012200")
         // ...and the follow-up action carries it to the server, which
         // re-renders the live screen with what it received.
+        awaitScreenText("Server saw 52.229700,21.012200")
+    }
+
+    /**
+     * The position a provider already holds is what it offers a newly
+     * registered listener, before anything the device takes afterwards — see
+     * `MAX_FIX_AGE_MS` in LocationFinder for where that one comes from. Taking
+     * it ends the ask with where the device used to be, and the real fix
+     * published a moment later then reaches nobody.
+     */
+    @Test
+    fun anOldFixIsNoAnswerToWhereTheDeviceIs() {
+        allowLocation()
+        post("forget_spot")
+        takeOverProviders()
+        // Published and then left to age rather than backdated: backdated, it
+        // would lose to a newer fix the providers still hold, and that one
+        // would be answered with while it is still current.
+        publish(STALE_LATITUDE, STALE_LONGITUDE)
+
+        openWhereAmI()
+        awaitScreenText("Server saw nothing")
+        SystemClock.sleep(STALE_AGE_MS)
+
+        device.findObject(By.text(screenText("Find me"))).click()
+        publishWhileTheTapLands()
+
+        // Reached only by passing the old fix over; taking it would have
+        // unregistered the shell before any of these were published.
+        awaitFix("At 52.229700,21.012200")
         awaitScreenText("Server saw 52.229700,21.012200")
     }
 }

@@ -7,6 +7,7 @@ import android.location.LocationManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import java.util.Locale
 
@@ -14,6 +15,15 @@ private const val TAG = "Latawiec"
 
 /** How long a RequestLocation waits for a fix before giving up on one. */
 private const val FIX_TIMEOUT_MS = 10_000L
+
+/**
+ * Older than this and a fix says where the device was, not where it is: at
+ * road speed ten seconds is a few hundred metres. What a provider offers a
+ * newly registered listener is the position it already holds, which on
+ * `passive` and `fused` is whatever another app last asked for — minutes old,
+ * and handed over before the device has taken a new one.
+ */
+private const val MAX_FIX_AGE_MS = 10_000L
 
 /**
  * One fix, from whichever provider answers first. The caller is told
@@ -28,9 +38,9 @@ class LocationFinder(private val context: Context) {
     private var waiting: ((String) -> Unit)? = null
 
     /**
-     * Every enabled provider is asked at once and the first fix wins: GPS
-     * gives the best one but indoors it never arrives, where the network
-     * provider answers in a second. `deliver` runs once, on the main
+     * Every enabled provider is asked at once and the first current fix
+     * wins: GPS gives the best one but indoors it never arrives, where the
+     * network provider answers in a second. `deliver` runs once, on the main
      * thread, with "" when there is no fix to be had.
      */
     fun find(deliver: (String) -> Unit) {
@@ -75,6 +85,11 @@ class LocationFinder(private val context: Context) {
 
     private inner class FixListener : LocationListener {
         override fun onLocationChanged(location: Location) {
+            // Not an answer to where the device is, so keep listening and let
+            // the give-up end the ask if nothing current arrives. Below zero
+            // is a fix from before a reboot, timed by a clock that has
+            // nothing to do with this one.
+            if (ageMs(location) !in 0..MAX_FIX_AGE_MS) return
             // Locale.US: a comma as the decimal separator would cut the pair
             // into three numbers on a Polish phone.
             answer(String.format(Locale.US, "%.6f,%.6f", location.latitude, location.longitude))
@@ -90,3 +105,11 @@ class LocationFinder(private val context: Context) {
         override fun onProviderDisabled(provider: String) = Unit
     }
 }
+
+/**
+ * Elapsed realtime, not `getTime`: it counts from boot and no clock change can
+ * move it within a boot. `getElapsedRealtimeAgeMillis` would say this in one
+ * call, but it is API 33 and the shell supports 26.
+ */
+private fun ageMs(location: Location): Long =
+    (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
