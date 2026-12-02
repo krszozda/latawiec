@@ -31,6 +31,13 @@ private const val SERVER = "http://10.0.2.2:8001"
 private const val LATITUDE = 52.2297
 private const val LONGITUDE = 21.0122
 
+/** Just past the age at which the shell stops taking a fix as current. */
+private const val STALE_AGE_MS = 11_000L
+
+/** Somewhere the device plainly is not, so taking the old fix is visible. */
+private const val STALE_LATITUDE = 10.0
+private const val STALE_LONGITUDE = 20.0
+
 /**
  * The shell asks every enabled provider and answers whichever gets in first,
  * so standing in for `gps` alone leaves the test asserting on a coin toss: on
@@ -187,4 +194,33 @@ class LocationTest {
         awaitScreenText("Server saw 52.229700,21.012200")
     }
 
+    /**
+     * The position a provider already holds is what it offers a newly
+     * registered listener, before anything the device takes afterwards — see
+     * `MAX_FIX_AGE_MS` in LocationFinder for where that one comes from. Taking
+     * it ends the ask with where the device used to be, and the real fix
+     * published a moment later then reaches nobody.
+     */
+    @Test
+    fun anOldFixIsNoAnswerToWhereTheDeviceIs() {
+        allowLocation()
+        post("forget_spot")
+        takeOverProviders()
+        // Published and then left to age rather than backdated: backdated, it
+        // would lose to a newer fix the providers still hold, and that one
+        // would be answered with while it is still current.
+        publish(STALE_LATITUDE, STALE_LONGITUDE)
+
+        openWhereAmI()
+        awaitScreenText("Server saw nothing")
+        SystemClock.sleep(STALE_AGE_MS)
+
+        device.findObject(By.text(screenText("Find me"))).click()
+        publishWhileTheTapLands()
+
+        // Reached only by passing the old fix over; taking it would have
+        // unregistered the shell before any of these were published.
+        awaitFix("At 52.229700,21.012200")
+        awaitScreenText("Server saw 52.229700,21.012200")
+    }
 }
