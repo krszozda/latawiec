@@ -209,7 +209,22 @@ No Android toolchain? Grab `latawiec-shell.apk` from the
 it, and it asks for your server's URL on first start — that plus
 `uvicorn examples.hello:app --host 0.0.0.0` is the whole setup.
 
-To build it yourself, start the example server and install the shell on a running
+The same release carries `latawiec-shell-ios-simulator.zip` for a Mac with Xcode, no
+other toolchain needed. It has no server baked in and on a simulator falls back to the
+Mac's loopback, so against the example above it needs nothing typed at all:
+
+```sh
+unzip latawiec-shell-ios-simulator.zip
+open -a Simulator                                  # simctl acts on a booted one
+xcrun simctl install booted LatawiecShell.app && xcrun simctl launch booted io.github.krszozda.latawiec.shell
+# another address: SIMCTL_CHILD_LATAWIEC_SERVER_URL=http://127.0.0.1:8001 xcrun simctl launch ...
+```
+
+A simulator is as far as a download goes — a build for an actual iPhone has to be signed
+for it — and at 15 MB it is the fat, unstripped kind, none of which reaches an app you
+ship. [docs/shipping.md](docs/shipping.md) has both stories.
+
+To build the shells yourself, start the example server and install the shell on a running
 emulator (the shell's default server URL is the emulator's host loopback):
 
 ```sh
