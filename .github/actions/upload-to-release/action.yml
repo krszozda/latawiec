@@ -1,0 +1,27 @@
+name: Upload to the release
+description: >
+  Attaches a file to the release for the tag being built. The GitHub release
+  is created by hand moments after the tag lands, so this waits for it
+  instead of racing it.
+
+inputs:
+  path:
+    description: The file to attach, relative to the workspace
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ASSET: ${{ inputs.path }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        for _ in $(seq 1 20); do
+          if gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber; then
+            exit 0
+          fi
+          sleep 30
+        done
+        echo "no release appeared for $GITHUB_REF_NAME" >&2
+        exit 1

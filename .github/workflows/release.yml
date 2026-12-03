@@ -34,18 +34,35 @@ jobs:
           java-version: "17"
       - run: ./gradlew :app:assembleRelease -PserverUrl= -PdebugSign -Pcleartext
         working-directory: shell-android
-      # The GitHub release is created by hand moments after the tag lands,
-      # so the upload waits for it instead of racing it.
       - run: |
           cp shell-android/app/build/outputs/apk/release/app-release.apk \
             latawiec-shell.apk
-          for attempt in $(seq 1 20); do
-            if gh release upload "$GITHUB_REF_NAME" latawiec-shell.apk --clobber; then
-              exit 0
-            fi
-            sleep 30
-          done
-          echo "no release appeared for $GITHUB_REF_NAME" >&2
-          exit 1
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: ./.github/actions/upload-to-release
+        with:
+          path: latawiec-shell.apk
+
+  # The same shell for iOS. It needs none of the APK's overrides: an empty
+  # LATAWIEC_SERVER_URL is already the default, plain http to a local server
+  # is already allowed by NSAllowsLocalNetworking, and a simulator build is
+  # signed ad-hoc with no identity at all.
+  shell-ios-app:
+    runs-on: macos-26
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - working-directory: shell-ios
+        run: |
+          xcodegen generate
+          xcodebuild build \
+            -project LatawiecShell.xcodeproj -scheme LatawiecShell \
+            -configuration Release -sdk iphonesimulator \
+            -derivedDataPath build
+      - run: |
+          cd shell-ios/build/Build/Products/Release-iphonesimulator
+          zip -qry "$GITHUB_WORKSPACE/latawiec-shell-ios-simulator.zip" \
+            LatawiecShell.app
+      - uses: ./.github/actions/upload-to-release
+        with:
+          path: latawiec-shell-ios-simulator.zip

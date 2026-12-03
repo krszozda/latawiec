@@ -5,7 +5,7 @@ point it at your production server, and it is your store app. Screens keep
 living in Python — a store release is only needed when the shell itself
 changes.
 
-## Try it first, no Android toolchain
+## Try it first, no toolchain
 
 Every release on GitHub carries `latawiec-shell.apk`: a generic,
 debug-signed shell with no server baked in. Install it on a phone or
@@ -13,6 +13,22 @@ emulator, start it, and it asks for your server's URL — pointed at
 `uvicorn examples.hello:app --host 0.0.0.0`, your Python renders on the
 phone five minutes after `pip install latawiec`. It is for trying things
 out, not for stores: brand your own build below when it is time.
+
+For iOS the release carries `latawiec-shell-ios-simulator.zip`, which is a
+simulator build: signed ad-hoc, so no account of any kind is needed to
+install it. Boot a simulator and `xcrun simctl install booted
+LatawiecShell.app`. With no server baked in the shell falls back to the
+Mac's loopback on a simulator, so the example above needs nothing typed;
+`SIMCTL_CHILD_LATAWIEC_SERVER_URL` on the `simctl launch` points it
+anywhere else. It is 15 MB against the APK's 2.9: a simulator build is
+unstripped and carries every architecture a simulator runs on, none of
+which reaches a build you ship.
+
+A build that runs on a phone has to be signed for that phone, which a free
+Apple ID does from Xcode for seven days at a time, onto a device you own.
+Handing one to anyone else is what needs the paid account — which is why
+that build is the one you make below, rather than one we could attach to a
+release.
 
 Before anything else, deploy your server with production settings:
 
