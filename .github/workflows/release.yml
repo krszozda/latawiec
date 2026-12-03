@@ -34,18 +34,9 @@ jobs:
           java-version: "17"
       - run: ./gradlew :app:assembleRelease -PserverUrl= -PdebugSign -Pcleartext
         working-directory: shell-android
-      # The GitHub release is created by hand moments after the tag lands,
-      # so the upload waits for it instead of racing it.
       - run: |
           cp shell-android/app/build/outputs/apk/release/app-release.apk \
             latawiec-shell.apk
-          for attempt in $(seq 1 20); do
-            if gh release upload "$GITHUB_REF_NAME" latawiec-shell.apk --clobber; then
-              exit 0
-            fi
-            sleep 30
-          done
-          echo "no release appeared for $GITHUB_REF_NAME" >&2
-          exit 1
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: ./.github/actions/upload-to-release
+        with:
+          path: latawiec-shell.apk
