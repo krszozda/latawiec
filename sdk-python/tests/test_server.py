@@ -1,8 +1,12 @@
+import asyncio
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.datastructures import UploadFile
+from starlette.types import Message
 
 import latawiec as lt
 
@@ -960,6 +964,159 @@ def test_an_oversized_upload_is_413_without_reaching_the_handler() -> None:
     probe = TestClient(_photo_app())
     too_big = b"x" * (1024 * 1024 + 1)
     assert probe.post("/uploads", files={"file": ("big.bin", too_big)}).status_code == 413
+
+
+_BOUNDARY = "----latawiec-test"
+_MULTIPART = {"Content-Type": f"multipart/form-data; boundary={_BOUNDARY}"}
+
+
+def _big_file(megabytes: int) -> Iterator[bytes]:
+    """A multipart body in megabyte pieces, with no Content-Length.
+
+    A sender that never says how much is coming is the case the cap has to
+    survive: there is no number to refuse up front.
+    """
+    yield (
+        f"--{_BOUNDARY}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="big.bin"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+    for _ in range(megabytes):
+        yield b"x" * (1024 * 1024)
+    yield f"\r\n--{_BOUNDARY}--\r\n".encode()
+
+
+class _Spool:
+    """Bytes the multipart parser put in temp files, and the parts it closed."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.written = 0
+        self.closed = 0
+        real_write, real_close = UploadFile.write, UploadFile.close
+
+        async def write(part: UploadFile, data: bytes) -> None:
+            self.written += len(data)
+            await real_write(part, data)
+
+        async def close(part: UploadFile) -> None:
+            self.closed += 1
+            await real_close(part)
+
+        monkeypatch.setattr(UploadFile, "write", write)
+        monkeypatch.setattr(UploadFile, "close", close)
+
+
+async def _post_piecewise(app: lt.Latawiec, body: Iterator[bytes]) -> int:
+    """POST /uploads with the body arriving a piece at a time, for the status.
+
+    TestClient hands the whole body over in one ASGI message, so a cap on the
+    stream would be reached before the parser had started; a real client's
+    body arrives in pieces, and that is the path the cap has to hold.
+    """
+    pieces = list(body)
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        if pieces:
+            return {"type": "http.request", "body": pieces.pop(0), "more_body": True}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "path": "/uploads",
+            "raw_path": b"/uploads",
+            "query_string": b"",
+            "root_path": "",
+            "scheme": "http",
+            "headers": [(k.lower().encode(), v.encode()) for k, v in _MULTIPART.items()],
+        },
+        receive,
+        send,
+    )
+    return next(m["status"] for m in sent if m["type"] == "http.response.start")
+
+
+def test_an_oversized_upload_is_refused_without_being_spooled_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cap holds the stream, not just what the handler is handed."""
+    spool = _Spool(monkeypatch)
+
+    status = asyncio.run(_post_piecewise(_photo_app(), _big_file(8)))  # capped at 1 MB
+
+    assert status == 413
+    # The parser was fed, and then cut off at the cap plus the allowance for
+    # the rest of the body — not at the eight megabytes on offer.
+    assert 0 < spool.written <= 2 * 1024 * 1024
+
+
+def test_an_upload_from_someone_without_a_token_is_refused_before_the_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spool = _Spool(monkeypatch)
+    guarded = _photo_app()
+
+    @guarded.auth
+    def auth(token: str | None) -> str | None:
+        return "pat" if token == "sezam" else None
+
+    response = TestClient(guarded).post("/uploads", content=_big_file(8), headers=_MULTIPART)
+
+    assert response.status_code == 401
+    assert spool.written == 0
+
+
+def test_an_upload_to_an_app_that_takes_none_is_refused_before_the_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spool = _Spool(monkeypatch)
+
+    response = TestClient(lt.Latawiec()).post("/uploads", content=_big_file(8), headers=_MULTIPART)
+
+    assert response.status_code == 404
+    assert spool.written == 0
+
+
+def test_a_part_nobody_asked_for_is_closed_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every part spooled a temp file of its own, the unwanted one included."""
+    spool = _Spool(monkeypatch)
+    probe = TestClient(_photo_app())
+
+    response = probe.post(
+        "/uploads",
+        files={"file": ("kite.jpg", b"xy"), "photo": ("a.png", b"x" * (1024 * 1024 + 1))},
+    )
+
+    assert response.status_code == 200
+    assert spool.closed == 2
+
+
+def test_a_body_that_is_not_a_multipart_file_is_422() -> None:
+    probe = TestClient(_photo_app())
+
+    assert probe.post("/uploads", content=b"not a form at all").status_code == 422
+    assert probe.post("/uploads", data={"file": "a string, not a file"}).status_code == 422
+    assert probe.post("/uploads", files={"photo": ("a.png", b"xy")}).status_code == 422
+    # A broken multipart body is the framework's own 400, as before.
+    assert probe.post("/uploads", content=b"junk", headers=_MULTIPART).status_code == 400
+
+
+def test_the_upload_endpoint_still_describes_its_body() -> None:
+    """The body is read by hand, so /docs only shows it if we say so."""
+    schema = TestClient(_photo_app()).get("/openapi.json").json()
+
+    body = schema["paths"]["/uploads"]["post"]["requestBody"]
+    assert body["required"] is True
+    declared = body["content"]["multipart/form-data"]["schema"]
+    assert declared["required"] == ["file"]
+    assert declared["properties"]["file"]["format"] == "binary"
 
 
 def test_uploads_respect_auth_and_404_without_a_handler() -> None:
