@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict, cast
@@ -18,13 +18,17 @@ from fastapi import (
     Header,
     HTTPException,
     Request,
-    UploadFile,
     WebSocket,
     WebSocketDisconnect,
 )
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+
+# Starlette's UploadFile, not FastAPI's subclass of it: the multipart parser
+# builds the former, so the latter would fail every isinstance check.
+from starlette.datastructures import FormData, UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.types import Scope
 
 from latawiec.components import Component, Navigate, render, versioned
@@ -103,6 +107,14 @@ class Upload:
     name: str
     content_type: str
     data: bytes
+
+
+# How far over max_upload_mb a body may run before the stream is cut off: the
+# envelope around the file and any small field beside it. Loose on purpose —
+# the file inside is measured exactly, so only the stream rides on this.
+_BODY_ALLOWANCE = 1 << 20
+
+_NEEDS_A_FILE = "the body needs a multipart file part named `file`"
 
 
 @dataclass(frozen=True)
@@ -270,7 +282,9 @@ class Latawiec(FastAPI):
         if max_upload_mb <= 0:
             raise ValueError("max_upload_mb is a positive number of megabytes")
         self.max_upload_mb = max_upload_mb
-        """POST /uploads rejects anything bigger with 413."""
+        """POST /uploads rejects anything bigger with 413, and stops reading
+        it there: this is the most an upload can cost the server, not just
+        the most a handler is handed."""
         self.app_links = app_links
         """Served under /.well-known so https links open the shells."""
         self.tabs = tuple(tabs)
@@ -310,7 +324,28 @@ class Latawiec(FastAPI):
         self.add_api_route("/screens/{name:path}", self._screen_payload)
         self.add_api_route("/actions/{name}", self._action_result, methods=["POST"])
         self.add_api_route("/devices", self._register_device, methods=["POST"])
-        self.add_api_route("/uploads", self._receive_upload, methods=["POST"])
+        self.add_api_route(
+            "/uploads",
+            self._receive_upload,
+            methods=["POST"],
+            # _receive_upload reads the body itself, so FastAPI has no
+            # parameter to infer it from; spelled out, /docs still shows
+            # what the endpoint takes.
+            openapi_extra={
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "multipart/form-data": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["file"],
+                                "properties": {"file": {"type": "string", "format": "binary"}},
+                            }
+                        }
+                    },
+                }
+            },
+        )
         if serve_preview:
             # Out of the schema: it is a page for a person, not part of the
             # API the shells and /docs describe.
@@ -821,11 +856,12 @@ class Latawiec(FastAPI):
     async def _receive_upload(
         self,
         request: Request,
-        file: UploadFile,
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict[str, str]:
         # Auth before existence, like everywhere else: anonymous clients
-        # cannot probe whether the app accepts uploads.
+        # cannot probe whether the app accepts uploads. Both answers come
+        # before the body is touched, so neither costs the server the upload
+        # it is refusing.
         user = None
         if self._auth is not None:
             user = await _call(self._auth, _bearer(authorization)) or None
@@ -837,31 +873,31 @@ class Latawiec(FastAPI):
                 )
         if self._upload_handler is None:
             raise HTTPException(status_code=404, detail="the app registered no upload handler")
-        # The multipart body is already spooled by the framework; the slice
-        # loop only caps what this handler holds in memory. The honest
-        # Content-Length check refuses obvious oversends early.
         limit = self.max_upload_mb * 1024 * 1024
+        ceiling = limit + _BODY_ALLOWANCE
+        # The stream is held to the ceiling anyway; a client that declares its
+        # size gets the same answer without the server reading a body for it.
         declared = request.headers.get("content-length", "")
-        if declared.isdigit() and int(declared) > limit + (1 << 20):
-            raise HTTPException(
-                status_code=413,
-                detail=f"uploads are capped at {self.max_upload_mb} MB",
+        if declared.isdigit() and int(declared) > ceiling:
+            raise self._over_cap()
+        form = await self._parse_upload(request, ceiling)
+        try:
+            file = form.get("file")
+            if not isinstance(file, UploadFile):
+                raise HTTPException(status_code=422, detail=_NEEDS_A_FILE)
+            # The ceiling the stream stopped at covers the whole body, so the
+            # file inside it is still unmeasured.
+            if (file.size or 0) > limit:
+                raise self._over_cap()
+            received = Upload(
+                name=file.filename or "upload",
+                content_type=file.content_type or "application/octet-stream",
+                data=await file.read(),
             )
-        chunks: list[bytes] = []
-        total = 0
-        while chunk := await file.read(1 << 20):
-            total += len(chunk)
-            if total > limit:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"uploads are capped at {self.max_upload_mb} MB",
-                )
-            chunks.append(chunk)
-        received = Upload(
-            name=file.filename or "upload",
-            content_type=file.content_type or "application/octet-stream",
-            data=b"".join(chunks),
-        )
+        finally:
+            # Every part, not just the one that was asked for: a spooled part
+            # left unclosed is a temp file left behind.
+            await form.close()
         handler, wants_context = self._upload_handler
         args = (
             (received, Context(user=user, **_device(request.headers)))
@@ -869,6 +905,44 @@ class Latawiec(FastAPI):
             else (received,)
         )
         return {"value": await _call(handler, *args)}
+
+    def _over_cap(self) -> HTTPException:
+        return HTTPException(
+            status_code=413,
+            detail=f"uploads are capped at {self.max_upload_mb} MB",
+        )
+
+    async def _parse_upload(self, request: Request, ceiling: int) -> FormData:
+        """The multipart body, read no further than `ceiling` bytes.
+
+        FastAPI's own `file: UploadFile` parameter is resolved before a route
+        runs, and the parser behind it spools a file part of any size to a
+        temp file with no cap of its own — so a request arriving in chunks
+        bought a temp file as large as it cared to send, whatever
+        max_upload_mb said, and whether or not the sender was authorized.
+        Parsing here instead puts the cap on the stream itself.
+        """
+        # The parser reads the boundary straight out of this header and has
+        # nothing to say when it is some other body altogether.
+        if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+            raise HTTPException(status_code=422, detail=_NEEDS_A_FILE)
+        try:
+            return await MultiPartParser(
+                request.headers, self._body_within(request, ceiling)
+            ).parse()
+        except MultiPartException as exc:
+            # The status FastAPI answers a malformed body with.
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+
+    async def _body_within(self, request: Request, ceiling: int) -> AsyncGenerator[bytes, None]:
+        seen = 0
+        async for chunk in request.stream():
+            seen += len(chunk)
+            if seen > ceiling:
+                # Raised through the parser, which closes the part it was
+                # filling on the way out.
+                raise self._over_cap()
+            yield chunk
 
     async def _register_device(
         self,
