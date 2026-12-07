@@ -37,8 +37,9 @@ jobs:
       # Among them, the one that puts the Python DSL's escaping through
       # DivKit's own evaluator: a JVM run is the only place that reaches it.
       - run: ./gradlew :app:testDebugUnitTest --no-daemon
-      # The instrumentation tests need a device, which this job has none of,
-      # but nothing else here compiles them — without this they rot quietly.
+      # The fast signal on the instrumentation tests: android-device runs
+      # them, but only behind an emulator boot, and a Kotlin warning in them
+      # (allWarningsAsErrors) should fail in two minutes, not in forty.
       - run: ./gradlew :app:compileDebugAndroidTestKotlin --no-daemon
       # The opt-in player lives in its own source set, which no other
       # build compiles — without this it could rot unnoticed.
@@ -51,10 +52,58 @@ jobs:
           echo "release APK: $size bytes ($((size / 1024)) KiB)"
           test "$size" -le 3000000
 
+  android-device:
+    runs-on: ubuntu-latest
+    # A wedged emulator or a test waiting on a view that never comes would
+    # otherwise sit here for six hours.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      # Without hardware acceleration the emulator is too slow to finish a
+      # suite, and on a GitHub runner /dev/kvm belongs to root until this
+      # rule hands it to everyone.
+      - name: let the runner use /dev/kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: ./.github/actions/serve-fixtures
+      # The image and device the suite is written against, and passes on: it
+      # borrows the system's own apps — a browser for open_url, the photo
+      # picker, the share sheet — and a plainer image carries fewer of them.
+      # The tests reach the fixtures at 10.0.2.2, the host's loopback as the
+      # emulator sees it.
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis_playstore
+          arch: x86_64
+          profile: pixel_8
+          working-directory: shell-android
+          script: ./gradlew :app:connectedDebugAndroidTest --no-daemon
+      - name: what failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-device
+          path: |
+            ${{ runner.temp }}/fixtures
+            shell-android/app/build/reports/androidTests
+            shell-android/app/build/outputs/androidTest-results
+
   ios:
     # VGSL (a DivKit dependency) needs the Swift toolchain of Xcode 26
     # (SendableMetatype), which the macos-15 image does not carry.
     runs-on: macos-26
+    # The UI tests take about five minutes once they start; the rest is the
+    # package resolve, the build and the boot. Same guard as android-device,
+    # with room for a slower runner.
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: shell-ios
@@ -62,7 +111,57 @@ jobs:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
       - run: xcodegen generate
+      - uses: ./.github/actions/serve-fixtures
+      # A device of our own, on the newest runtime the image carries — the iOS
+      # the shell's users are on. Naming an iPhone is ambiguous when three
+      # runtimes offer the same one, so resolve the runtime first and print
+      # it: a runner-image bump moves this gate to another iOS, and the log
+      # should say which. A device nobody has used holds no keychain entry
+      # and no screen left over from an earlier run.
+      - name: a simulator to test on
+        run: |
+          runtime=$(xcrun simctl list runtimes available |
+            sed -n 's/^iOS \([0-9.]*\) .*- \(com\.apple\.CoreSimulator\.SimRuntime\.iOS[^ ]*\)$/\1 \2/p' |
+            sort -V | tail -1)
+          echo "testing on iOS ${runtime% *}"
+          udid=$(xcrun simctl create latawiec-ci 'iPhone 17' "${runtime#* }")
+          xcrun simctl bootstatus "$udid" -b
+          echo "SIMULATOR=$udid" >> "$GITHUB_ENV"
+      # This build signs itself ad hoc, which is what the suite needs:
+      # CODE_SIGNING_ALLOWED=NO leaves the app unable to write the keychain
+      # and the auth tests fail on it. Building for the test run covers the
+      # compile this job used to do on its own.
+      # Five tests are left out, from three causes, each measured on a
+      # simulator here rather than guessed at. CLAUDE.md points at this list
+      # for anyone running the suite by hand:
+      #   three of StoreTests' four — every SKTestSession write answers
+      #     SKInternalErrorDomain Code=3 on 26.4 and 26.5, so the local store
+      #     holds no product. Two of them cannot make the purchase they are
+      #     about. The third, the refusal, would pass for the wrong reason:
+      #     an empty store refuses everything, so it can no longer fail on
+      #     the behaviour it is named for. All four pass on 26.2.
+      #     testAnUnknownProductSaysWhichOne asks for a product that is not
+      #     in the configuration either way, so it still runs.
+      #   LocationUITests — no fix reaches the shell on 26.4 or 26.5, on a
+      #     device created for the run with location granted and set, so the
+      #     server sees nothing; passes on 26.2.
+      #   MapUITests — MKMapView does not publish its annotations to
+      #     XCUITest, so the marker is never found, on every runtime.
+      # Everything else runs, both bundles, and has to pass.
       - run: >
-          xcodebuild -project LatawiecShell.xcodeproj -scheme LatawiecShell
-          -destination 'generic/platform=iOS Simulator'
-          CODE_SIGNING_ALLOWED=NO build
+          xcodebuild test -project LatawiecShell.xcodeproj -scheme LatawiecShell
+          -destination "platform=iOS Simulator,id=$SIMULATOR"
+          -skip-testing:LatawiecShellTests/StoreTests/testBuyingReturnsAReceiptWorthSending
+          -skip-testing:LatawiecShellTests/StoreTests/testAPurchaseStaysUnfinishedUntilItIsDelivered
+          -skip-testing:LatawiecShellTests/StoreTests/testAStoreThatRefusesSaysSoRatherThanGranting
+          -skip-testing:LatawiecShellUITests/LocationUITests
+          -skip-testing:LatawiecShellUITests/MapUITests
+          -resultBundlePath "$RUNNER_TEMP/ios-tests.xcresult"
+      - name: what failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-device
+          path: |
+            ${{ runner.temp }}/fixtures
+            ${{ runner.temp }}/ios-tests.xcresult

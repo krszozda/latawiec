@@ -5,6 +5,12 @@ import XCTest
 /// Buys for real, against the local store in Latawiec.storekit, so the
 /// path that matters — a signed receipt coming back — is covered without
 /// App Store Connect or a sandbox account.
+///
+/// On iOS 26.4 and 26.5 only testAnUnknownProductSaysWhichOne runs:
+/// SKTestSession cannot write the simulator's store there, so nothing can
+/// be bought, and the refusal would pass for the wrong reason because an
+/// empty store refuses everything. CI skips those three and the `ios` job
+/// in .github/workflows/ci.yml says so; all four pass on 26.2.
 final class StoreTests: XCTestCase {
     private var session: SKTestSession!
 

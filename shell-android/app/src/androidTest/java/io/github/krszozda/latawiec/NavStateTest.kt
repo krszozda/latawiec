@@ -48,6 +48,9 @@ class NavStateTest {
         assertTrue(device.wait(Until.hasObject(By.focused(true)), TIMEOUT_MS))
         device.findObject(By.focused(true)).text = "kite"
         device.pressBack() // dismiss the keyboard
+        // This Text reads the same variable Submit sends, so its appearance
+        // says the commit landed before the tap goes out.
+        awaitScreenText("Hello, kite!")
 
         device.findObject(By.text(screenText("Greet"))).click()
         awaitScreenText("The server greeted kite.")
