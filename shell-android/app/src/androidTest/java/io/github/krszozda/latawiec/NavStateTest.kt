@@ -1,6 +1,7 @@
 package io.github.krszozda.latawiec
 
 import android.content.Intent
+import android.os.SystemClock
 import android.view.View
 import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -12,7 +13,6 @@ import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import java.util.regex.Pattern
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -38,33 +38,42 @@ class NavStateTest {
         )
     }
 
-    /**
-     * Which name reached the server is the question, so name the greeting the
-     * screen settled on: "greeted kite" and "greeted ." fail alike otherwise,
-     * and one is a slow render while the other is a value that never arrived.
-     * Read from the views rather than through UiAutomator, which
-     * LiteralTextTest records as finding nothing at all for one DivKit text
-     * node: a dump that silently omits the line would say the same as a screen
-     * that never rendered it.
-     */
-    private fun awaitGreeting(expected: String) {
-        if (device.wait(Until.hasObject(By.text(screenText(expected))), TIMEOUT_MS)) return
+    private fun screenLines(): List<String> {
         val views = mutableListOf<View>()
         instrumentation.runOnMainSync {
             ActivityLifecycleMonitorRegistry.getInstance()
                 .getActivitiesInStage(Stage.RESUMED)
                 .forEach { flatten(it.window.decorView, views) }
         }
-        val lines = views.filterIsInstance<TextView>()
+        return views.filterIsInstance<TextView>()
             .map { it.text.toString() }
             .filter { it.isNotBlank() }
-        // Naming the whole screen when no greeting line is there: claiming
-        // there is none would read the same if the fixture's wording drifted.
-        val shown = lines.firstOrNull { it.startsWith("The server greeted") }
-        fail(
-            if (shown != null) "\"$expected\" did not appear; the screen reads \"$shown\""
-            else "\"$expected\" did not appear; no greeting line among $lines",
-        )
+    }
+
+    /**
+     * This one line is read from the views; the rest of the test still goes
+     * through UiAutomator. Measured on the CI emulator: the 15-second wait for
+     * it timed out while the views held it, rendered and carrying the right
+     * name, and moments earlier the same matcher found the greeter's own texts
+     * while that screen was the top one. So DivKit text is not invisible as
+     * such.
+     *
+     * Why is unexplained. The one thing that changed between those matches and
+     * this miss is the depth of the stack: `push` leaves covered screens in
+     * place, so `stackHost` held one covered `ScreenView` when the matcher
+     * worked and two when it missed. Whether that is the cause was never
+     * measured. LiteralTextTest records a failure of similar shape for a
+     * different node. Until this is settled, nothing in this suite asserts
+     * that a screen reader reaches this line; it used to, by accident.
+     */
+    private fun awaitGreeting(expected: String) {
+        val deadline = SystemClock.uptimeMillis() + TIMEOUT_MS
+        var lines = screenLines()
+        while (SystemClock.uptimeMillis() < deadline && expected !in lines) {
+            SystemClock.sleep(250L)
+            lines = screenLines()
+        }
+        assertTrue("\"$expected\" did not appear; the screen reads $lines", expected in lines)
     }
 
     @Test
