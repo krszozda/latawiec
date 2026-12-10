@@ -27,8 +27,8 @@ class LiteralTextTest {
     // UiAutomator for text. UiAutomator's search does not reach the
     // "Sent @{total} items" node at all: on the emulator every matcher comes
     // back empty for it — the exact string, a pattern, ".*total.*" with
-    // DOTALL, even By.textContains("Sent") — while crawling the accessibility
-    // tree directly finds that node holding exactly those 19 characters, and
+    // DOTALL, even By.textContains("Sent") — while crawling the view tree
+    // directly finds that node holding exactly those 19 characters, and
     // the same matchers do find its three sibling texts. Why is unexplained.
     // The views are what the user sees, so the views are what this asserts.
     private fun views(): List<View> {
