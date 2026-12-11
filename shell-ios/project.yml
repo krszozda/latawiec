@@ -6,6 +6,17 @@ packages:
   DivKit:
     url: https://github.com/divkit/divkit-ios
     exactVersion: 33.10.0
+schemes:
+  LatawiecShell:
+    build:
+      targets:
+        LatawiecShell: all
+    test:
+      # Xcode's own scheme for the app runs the unit tests and leaves the UI
+      # tests out, so both are named here.
+      targets:
+        - LatawiecShellTests
+        - LatawiecShellUITests
 targets:
   LatawiecShell:
     type: application

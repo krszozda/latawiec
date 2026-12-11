@@ -1,0 +1,50 @@
+name: Serve the example fixtures
+description: >
+  Starts the five example servers the device suites drive and waits until each
+  answers its manifest: hello on 8000, tabs on 8001, auth on 8002, prod on
+  8004 and live on 8005. Port 8009 is left empty on purpose — the feedback
+  tests point at it to see what a shell does with a server that is not there.
+  One log per fixture lands in $RUNNER_TEMP/fixtures, which the caller uploads
+  when a suite fails.
+
+runs:
+  using: composite
+  steps:
+    # No cache. On the macOS runner this action's setup-uv post step died
+    # with uv exit code 2 after five minutes, failing a job whose tests had
+    # already passed; the same step succeeded on the Linux runner, and the
+    # cause was never established. Switching the cache off drops that post
+    # step altogether instead of guessing at it, and costs the two device
+    # jobs one dependency resolve each. The python job keeps its own cache.
+    - uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: false
+    - shell: bash
+      working-directory: sdk-python
+      run: uv sync
+    - shell: bash
+      working-directory: sdk-python
+      run: |
+        logs="$RUNNER_TEMP/fixtures"
+        mkdir -p "$logs"
+        # The same --host the suites' own headers tell you to run them with.
+        for fixture in $FIXTURES; do
+          nohup uv run uvicorn "examples.${fixture%:*}:app" \
+            --host 0.0.0.0 --port "${fixture#*:}" \
+            > "$logs/${fixture%:*}.log" 2>&1 &
+        done
+        for fixture in $FIXTURES; do
+          name=${fixture%:*}
+          for _ in $(seq 1 60); do
+            if curl -fs -o /dev/null "http://127.0.0.1:${fixture#*:}/manifest"; then
+              echo "$name is up on ${fixture#*:}"
+              continue 2
+            fi
+            sleep 1
+          done
+          echo "::error::$name never answered on ${fixture#*:}"
+          cat "$logs/$name.log"
+          exit 1
+        done
+      env:
+        FIXTURES: hello:8000 tabs:8001 auth:8002 prod:8004 live:8005

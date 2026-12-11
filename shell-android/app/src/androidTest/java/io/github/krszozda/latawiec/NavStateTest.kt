@@ -1,8 +1,13 @@
 package io.github.krszozda.latawiec
 
 import android.content.Intent
+import android.os.SystemClock
+import android.view.View
+import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
@@ -19,7 +24,9 @@ private const val TIMEOUT_MS = 15_000L
 @RunWith(AndroidJUnit4::class)
 class NavStateTest {
 
-    private val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val device = UiDevice.getInstance(instrumentation)
+    private val context = instrumentation.targetContext
 
     // DivKit reports laid-out text with soft line breaks; see TabBarTest.
     private fun screenText(text: String): Pattern = Pattern.compile(text.replace(" ", "\\s+"))
@@ -31,9 +38,46 @@ class NavStateTest {
         )
     }
 
+    private fun screenLines(): List<String> {
+        val views = mutableListOf<View>()
+        instrumentation.runOnMainSync {
+            ActivityLifecycleMonitorRegistry.getInstance()
+                .getActivitiesInStage(Stage.RESUMED)
+                .forEach { flatten(it.window.decorView, views) }
+        }
+        return views.filterIsInstance<TextView>()
+            .map { it.text.toString() }
+            .filter { it.isNotBlank() }
+    }
+
+    /**
+     * This one line is read from the views; the rest of the test still goes
+     * through UiAutomator. Measured on the CI emulator: the 15-second wait for
+     * it timed out while the views held it, rendered and carrying the right
+     * name, and moments earlier the same matcher found the greeter's own texts
+     * while that screen was the top one. So DivKit text is not invisible as
+     * such.
+     *
+     * Why is unexplained. The one thing that changed between those matches and
+     * this miss is the depth of the stack: `push` leaves covered screens in
+     * place, so `stackHost` held one covered `ScreenView` when the matcher
+     * worked and two when it missed. Whether that is the cause was never
+     * measured. LiteralTextTest records a failure of similar shape for a
+     * different node. Until this is settled, nothing in this suite asserts
+     * that a screen reader reaches this line; it used to, by accident.
+     */
+    private fun awaitGreeting(expected: String) {
+        val deadline = SystemClock.uptimeMillis() + TIMEOUT_MS
+        var lines = screenLines()
+        while (SystemClock.uptimeMillis() < deadline && expected !in lines) {
+            SystemClock.sleep(250L)
+            lines = screenLines()
+        }
+        assertTrue("\"$expected\" did not appear; the screen reads $lines", expected in lines)
+    }
+
     @Test
     fun typedStateSurvivesBackNavigation() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
         context.startActivity(
             Intent(context, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
@@ -48,9 +92,12 @@ class NavStateTest {
         assertTrue(device.wait(Until.hasObject(By.focused(true)), TIMEOUT_MS))
         device.findObject(By.focused(true)).text = "kite"
         device.pressBack() // dismiss the keyboard
+        // This Text reads the same variable Submit sends, so its appearance
+        // says the commit landed before the tap goes out.
+        awaitScreenText("Hello, kite!")
 
         device.findObject(By.text(screenText("Greet"))).click()
-        awaitScreenText("The server greeted kite.")
+        awaitGreeting("The server greeted kite.")
 
         // Back pops to the greeter view itself: the variable the user typed
         // is still in its card, not refetched away.

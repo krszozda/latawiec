@@ -45,6 +45,17 @@ and `shell-ios/`.
   `xcrun simctl privacy booted grant location io.github.krszozda.latawiec.shell`.
   Run `xcodebuild test` without CODE_SIGNING_ALLOWED=NO: an unsigned build
   cannot write the Keychain (-34018) and the auth test fails on it.
+  Five more cannot pass on the runtime CI uses, and it skips exactly those:
+  the `ios` job in `.github/workflows/ci.yml` names each one with what was
+  measured and on which runtime. One of them changes what you do by hand:
+  the simctl location commands above take effect only on 26.2.
+- Two Android instrumentation tests read text from the views instead of
+  asking UiAutomator for it, because a matcher can come back empty for a
+  DivKit text node the views hold: `LiteralTextTest` for an escaped
+  expression, on every emulator, and `NavStateTest` for the thanks screen's
+  line, on the CI emulator alone. Each says what was measured, and neither is
+  explained. Write a new assertion as a UiAutomator matcher and move it to
+  the views only after measuring that it cannot see the node.
 - DivKit APIs are verified against the published artifacts (javap on the Android AAR
   classes, the tagged divkit-ios sources) before use, not written from memory.
 - Shell apps stay near native weight: Android release builds are minified and
