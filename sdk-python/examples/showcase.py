@@ -312,10 +312,14 @@ def device() -> lt.Component:
 
 
 @app.upload
-def receive(file: lt.Upload) -> str:
-    # A real app stores the bytes and returns their URL; this one echoes a
-    # known image back so the picker has something to preview.
-    return f"{BASE}/assets/home.png?bytes={len(file.data)}"
+async def receive(file: lt.Upload) -> str:
+    # What a real app does: stream the bytes to wherever they live and return
+    # their URL. This one counts them and throws them away, so the picker has
+    # a known image to preview without the example owning a bucket.
+    stored = 0
+    async for chunk in file.chunks():
+        stored += len(chunk)
+    return f"{BASE}/assets/home.png?bytes={stored}"
 
 
 RECEIPTS: dict[str, str] = {}

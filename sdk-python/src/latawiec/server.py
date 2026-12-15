@@ -10,7 +10,7 @@ import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypedDict, cast
+from typing import Annotated, Any, BinaryIO, Literal, TypedDict, cast
 from urllib.parse import parse_qs
 
 from fastapi import (
@@ -100,13 +100,42 @@ class AppLinks:
             raise ValueError("android_package needs at least one signing fingerprint")
 
 
+_CHUNK = 64 * 1024
+
+
 @dataclass(frozen=True)
 class Upload:
-    """What POST /uploads hands to the @app.upload handler."""
+    """What POST /uploads hands to the @app.upload handler.
+
+    The parser keeps a part of up to a megabyte in memory and spools a bigger
+    one to a temp file. Either way nothing copies it a second time until the
+    handler asks: `size` costs nothing, `chunks()` costs one 64 KiB buffer,
+    and `read()` costs the file's own length, which is why it is a call
+    rather than an attribute.
+
+    Read it one at a time, and only while the handler runs. Two reads at once
+    corrupt each other: they share one handle, so each lands wherever the
+    other left it, and a consumer gets fragments, bytes twice over, or both,
+    with nothing raised to say so — a fan-out to two stores has to take its
+    turns. Once the handler returns the file is closed, so a handler that
+    wants the bytes afterwards has to put them somewhere itself.
+    """
 
     name: str
     content_type: str
-    data: bytes
+    size: int
+    _file: BinaryIO = field(repr=False)
+
+    async def read(self) -> bytes:
+        """The whole file, in memory. Bounded by the app's max_upload_mb."""
+        await run_in_threadpool(self._file.seek, 0)
+        return await run_in_threadpool(self._file.read)
+
+    async def chunks(self) -> AsyncGenerator[bytes, None]:
+        """The file from the start, 64 KiB at a time, holding one piece."""
+        await run_in_threadpool(self._file.seek, 0)
+        while chunk := await run_in_threadpool(self._file.read, _CHUNK):
+            yield chunk
 
 
 # How far over max_upload_mb a body may run before the stream is cut off: the
@@ -404,10 +433,12 @@ class Latawiec(FastAPI):
         The handler gets an Upload (and optionally a Context) and returns
         the string the picker's variable is set to — typically a URL the
         screen can show and a Submit can forward. Where the bytes go is the
-        app's business: disk, S3, a database. Uploads respect @app.auth the
-        way screens and actions do — with no public variant on purpose:
-        anonymous writable endpoints invite abuse. Anything over
-        max_upload_mb answers 413 before reaching the handler.
+        app's business: disk, S3, a database — and a handler that wants them
+        is `async def`, because a sync one runs in a threadpool with nothing
+        to await on. Uploads respect @app.auth the way screens and actions do
+        — with no public variant on purpose: anonymous writable endpoints
+        invite abuse. Anything over max_upload_mb answers 413 before reaching
+        the handler.
         """
         self._upload_handler = (handler, _wants_context(handler, without=1))
         return handler
@@ -887,24 +918,29 @@ class Latawiec(FastAPI):
                 raise HTTPException(status_code=422, detail=_NEEDS_A_FILE)
             # The ceiling the stream stopped at covers the whole body, so the
             # file inside it is still unmeasured.
-            if (file.size or 0) > limit:
+            size = file.size or 0
+            if size > limit:
                 raise self._over_cap()
             received = Upload(
                 name=file.filename or "upload",
                 content_type=file.content_type or "application/octet-stream",
-                data=await file.read(),
+                size=size,
+                _file=file.file,
             )
+            handler, wants_context = self._upload_handler
+            args = (
+                (received, Context(user=user, **_device(request.headers)))
+                if wants_context
+                else (received,)
+            )
+            # Inside the form's lifetime, unlike every other handler: the
+            # Upload reads the part, so closing it first would leave the
+            # handler holding a closed file instead of the upload.
+            return {"value": await _call(handler, *args)}
         finally:
             # Every part, not just the one that was asked for: a spooled part
             # left unclosed is a temp file left behind.
             await form.close()
-        handler, wants_context = self._upload_handler
-        args = (
-            (received, Context(user=user, **_device(request.headers)))
-            if wants_context
-            else (received,)
-        )
-        return {"value": await _call(handler, *args)}
 
     def _over_cap(self) -> HTTPException:
         return HTTPException(

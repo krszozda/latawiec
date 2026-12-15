@@ -160,10 +160,16 @@ App and server (Latawiec subclasses FastAPI):
   never touches, so run one instance or refresh every instance off a shared
   bus (docs/shipping.md). `name` is the template as registered, so a routed
   screen takes "chat/{room}", not "chat/42", and pushes to every room.
-- @app.upload registers the file sink: it gets an Upload(name, content_type,
-  data: bytes) plus optional ctx and returns the string the picker's variable
-  is set to. Respects @app.auth; bodies over max_upload_mb (Latawiec arg,
-  default 10) answer 413.
+- @app.upload registers the file sink: it gets an Upload (.name,
+  .content_type, .size) plus optional ctx and returns the string the picker's
+  variable is set to. Nothing copies the file a second time until asked:
+  `await file.read()` for all of it, `async for chunk in file.chunks()` to
+  stream it 64 KiB at a time, and both only until the handler returns, since
+  the part is closed then. Read it one at a time: two at once share a handle
+  and corrupt each other's stream. A handler that reads the bytes is `async def`
+  — a sync one runs in a threadpool with nothing to await on, so it is for
+  the name-and-size case, as in examples/tabs.py. Respects @app.auth; bodies
+  over max_upload_mb (Latawiec arg, default 10) answer 413.
 - @app.device registers the push-token sink (token, optional ctx) and turns
   push on; a push message's data "screen" key opens that screen on tap.
   Sending is the app's job (its own FCM/APNs credentials); docs/shipping.md

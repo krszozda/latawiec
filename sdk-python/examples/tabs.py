@@ -54,7 +54,7 @@ def receive_photo(file: lt.Upload, ctx: lt.Context) -> str:
     # The fixture only proves the round trip: echo a known image back, with
     # the byte count in the query so tests can assert it arrived whole.
     host = "10.0.2.2" if ctx.platform == "android" else "127.0.0.1"
-    return f"http://{host}:8001/assets/home.png?bytes={len(file.data)}"
+    return f"http://{host}:8001/assets/home.png?bytes={file.size}"
 
 
 @app.screen("photo")
