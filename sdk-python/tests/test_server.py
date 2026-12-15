@@ -1,4 +1,5 @@
 import asyncio
+import tempfile
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -944,8 +945,9 @@ def _photo_app() -> lt.Latawiec:
     albums = lt.Latawiec(max_upload_mb=1)
 
     @albums.upload
-    def receive(file: lt.Upload, ctx: lt.Context) -> str:
-        return f"{file.name}|{file.content_type}|{len(file.data)}|{ctx.platform}"
+    async def receive(file: lt.Upload, ctx: lt.Context) -> str:
+        body = await file.read()
+        return f"{file.name}|{file.content_type}|{file.size}|{len(body)}|{ctx.platform}"
 
     return albums
 
@@ -957,7 +959,7 @@ def test_an_upload_reaches_the_handler_with_its_identity() -> None:
         files={"file": ("kite.jpg", b"x" * 42, "image/jpeg")},
         headers={"X-Latawiec-Platform": "android"},
     )
-    assert response.json() == {"value": "kite.jpg|image/jpeg|42|android"}
+    assert response.json() == {"value": "kite.jpg|image/jpeg|42|42|android"}
 
 
 def test_an_oversized_upload_is_413_without_reaching_the_handler() -> None:
@@ -987,12 +989,18 @@ def _big_file(megabytes: int) -> Iterator[bytes]:
 
 
 class _Spool:
-    """Bytes the multipart parser put in temp files, and the parts it closed."""
+    """What the parser put in temp files, what was read back, what it closed.
+
+    `reads` holds the size asked for by every read of a spool, which is the
+    one place a second copy of an upload's bytes can be made.
+    """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.written = 0
         self.closed = 0
+        self.reads: list[int] = []
         real_write, real_close = UploadFile.write, UploadFile.close
+        real_read = tempfile.SpooledTemporaryFile[bytes].read
 
         async def write(part: UploadFile, data: bytes) -> None:
             self.written += len(data)
@@ -1002,8 +1010,13 @@ class _Spool:
             self.closed += 1
             await real_close(part)
 
+        def read(holding: tempfile.SpooledTemporaryFile[bytes], size: int = -1) -> bytes:
+            self.reads.append(size)
+            return real_read(holding, size)
+
         monkeypatch.setattr(UploadFile, "write", write)
         monkeypatch.setattr(UploadFile, "close", close)
+        monkeypatch.setattr(tempfile.SpooledTemporaryFile, "read", read)
 
 
 async def _post_piecewise(app: lt.Latawiec, body: Iterator[bytes]) -> int:
@@ -1106,6 +1119,77 @@ def test_a_body_that_is_not_a_multipart_file_is_422() -> None:
     assert probe.post("/uploads", files={"photo": ("a.png", b"xy")}).status_code == 422
     # A broken multipart body is the framework's own 400, as before.
     assert probe.post("/uploads", content=b"junk", headers=_MULTIPART).status_code == 400
+
+
+def test_a_handler_that_only_wants_the_size_never_reads_the_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The point of the whole arrangement: size costs no memory."""
+    spool = _Spool(monkeypatch)
+    weighing = lt.Latawiec()
+
+    @weighing.upload
+    def receive(file: lt.Upload) -> str:
+        return str(file.size)
+
+    response = TestClient(weighing).post("/uploads", files={"file": ("kite.jpg", b"x" * 4096)})
+
+    assert response.json() == {"value": "4096"}
+    assert spool.reads == []
+
+
+def test_chunks_hands_over_the_whole_file_a_buffer_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spool = _Spool(monkeypatch)
+    streaming = lt.Latawiec()
+
+    @streaming.upload
+    async def receive(file: lt.Upload) -> str:
+        sizes = [len(chunk) async for chunk in file.chunks()]
+        return f"{sum(sizes)} in {len(sizes)}, largest {max(sizes)}"
+
+    response = TestClient(streaming).post("/uploads", files={"file": ("kite.jpg", b"x" * 160_000)})
+
+    # A set, not a count: the loop's last read is how it finds the end of
+    # the file, not part of what the buffer promises.
+    assert response.json() == {"value": "160000 in 3, largest 65536"}
+    assert set(spool.reads) == {64 * 1024}
+
+
+def test_a_second_read_hands_over_the_file_again_not_what_is_left_of_it() -> None:
+    """Both reads say "the file", so both rewind. The parser hands the part
+    over already rewound, which would hide a missing seek on a first read."""
+    twice = lt.Latawiec()
+
+    @twice.upload
+    async def receive(file: lt.Upload) -> str:
+        read = len(await file.read())
+        streamed = sum([len(chunk) async for chunk in file.chunks()])
+        return f"{read} read, {streamed} streamed, {len(await file.read())} read"
+
+    response = TestClient(twice).post("/uploads", files={"file": ("kite.jpg", b"x" * 100_000)})
+
+    assert response.json() == {"value": "100000 read, 100000 streamed, 100000 read"}
+
+
+def test_an_upload_kept_past_the_handler_cannot_be_read_from() -> None:
+    """The docstring's promise, enforced by the part being closed."""
+    kept: list[lt.Upload] = []
+    hoarding = lt.Latawiec()
+
+    @hoarding.upload
+    def receive(file: lt.Upload) -> str:
+        kept.append(file)
+        return "kept it"
+
+    assert TestClient(hoarding).post("/uploads", files={"file": ("kite.jpg", b"xy")}).json() == {
+        "value": "kept it"
+    }
+    # The type only: the message is whichever store held the part ("I/O
+    # operation on closed file." in memory, "seek of closed file" spooled).
+    with pytest.raises(ValueError):
+        asyncio.run(kept[0].read())
 
 
 def test_the_upload_endpoint_still_describes_its_body() -> None:
