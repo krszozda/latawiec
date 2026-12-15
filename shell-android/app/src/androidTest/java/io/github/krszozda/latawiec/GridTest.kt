@@ -58,9 +58,16 @@ class GridTest {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 .putExtra("serverUrl", "http://10.0.2.2:8001"),
         )
+        // Laid out, not merely present: a TextView is in the tree before the
+        // layout pass gives it a size, and sampling in between reads every
+        // tile as zero wide, which is the very thing this test calls a bug.
+        // A grid that really lays out zero wide runs the deadline out and
+        // then fails on the width assertions below, as it should.
         val deadline = SystemClock.uptimeMillis() + TIMEOUT_MS
         var shown = labels()
-        while (SystemClock.uptimeMillis() < deadline && shown.none { it.text == "south" }) {
+        while (SystemClock.uptimeMillis() < deadline &&
+            shown.none { it.text == "south" && it.width > 0 }
+        ) {
             SystemClock.sleep(250L)
             shown = labels()
         }
