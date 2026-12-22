@@ -13,7 +13,11 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
+import java.io.ByteArrayOutputStream
 import java.util.regex.Pattern
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -39,32 +43,35 @@ class ImagePickerTest {
 
     private var seeded: Uri? = null
 
-    @org.junit.After
+    @After
     fun unseed() {
         seeded?.let { context.contentResolver.delete(it, null, null) }
     }
 
     /** The picker needs something to show; apps may insert their own media. */
-    private fun seedPhoto() {
+    private fun seedPhoto(): Int {
+        val png = ByteArrayOutputStream()
+        val bitmap = createBitmap(64, 64)
+        bitmap.eraseColor(Color.BLUE)
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, png)
+        val bytes = png.toByteArray()
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "latawiec-seed.png")
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
         }
-        val uri = context.contentResolver.insert(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            values,
-        ) ?: return
-        seeded = uri
-        context.contentResolver.openOutputStream(uri)?.use { stream ->
-            val bitmap = createBitmap(64, 64)
-            bitmap.eraseColor(Color.BLUE)
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-        }
+        val row = checkNotNull(
+            context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values),
+        ) { "MediaStore took no row for the photo to pick" }
+        seeded = row
+        checkNotNull(context.contentResolver.openOutputStream(row)) {
+            "MediaStore's own row for the photo would not open"
+        }.use { it.write(bytes) }
+        return bytes.size
     }
 
     @Test
-    fun tappingThePickerOpensTheSystemPhotoPicker() {
-        seedPhoto()
+    fun aPhotoFromTheGalleryReachesTheServerAndPreviews() {
+        val seededBytes = seedPhoto()
         context.startActivity(
             Intent(context, MainActivity::class.java)
                 .setAction(Intent.ACTION_VIEW)
@@ -75,18 +82,32 @@ class ImagePickerTest {
         awaitScreenText("Pick a photo")
         device.findObject(By.text(screenText("Choose a photo"))).click()
 
-        // The system picker takes the foreground; its UI varies by OS
-        // version, so leaving the shell is the stable signal.
-        val deadline = android.os.SystemClock.uptimeMillis() + TIMEOUT_MS
-        var left = false
-        while (android.os.SystemClock.uptimeMillis() < deadline) {
-            if (device.currentPackageName != context.packageName) {
-                left = true
-                break
-            }
-            android.os.SystemClock.sleep(250)
-        }
-        assertTrue("the photo picker never opened", left)
-        device.pressBack()
+        // icon_thumbnail is MediaProvider's own id for a grid cell, and the
+        // first one found is the newest photo, so the row seeded above.
+        // Measured on the API 35 google_apis_playstore image CI runs.
+        val cell = device.wait(
+            Until.findObject(
+                By.res("com.google.android.providers.media.module:id/icon_thumbnail"),
+            ),
+            TIMEOUT_MS,
+        )
+        assertNotNull("the system picker showed no grid cell", cell)
+        cell.click()
+
+        // The fixture echoes the byte count it received, so the seed's length
+        // coming back says that many bytes crossed the picker's content URI,
+        // the multipart body and @app.upload. An equality rather than a look
+        // for "bytes=" because the seed is a bare PNG this test wrote, and
+        // the picker was measured to hand it back at its own length.
+        val echoed = device.wait(
+            Until.findObject(By.text(Pattern.compile(".*\\?bytes=\\d+"))),
+            TIMEOUT_MS,
+        )
+        assertNotNull("the picked photo never reached the server", echoed)
+        assertEquals(
+            "the server was handed some other photo",
+            "bytes=$seededBytes",
+            echoed.text.substringAfterLast("?"),
+        )
     }
 }
